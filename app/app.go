@@ -179,7 +179,12 @@ func (app *App) initializeServices() (*mcpsdk.Server, error) {
 	app.logger.Info("Creating MCP server and registering tools...")
 	mcpServer := mcpsdk.NewServer(
 		&mcpsdk.Implementation{Name: "Kite MCP Server", Version: app.Version},
-		nil,
+		&mcpsdk.ServerOptions{
+			Capabilities: &mcpsdk.ServerCapabilities{
+				Tools: &mcpsdk.ToolCapabilities{},
+			},
+			Instructions: serverInstructions,
+		},
 	)
 	mcp.RegisterTools(mcpServer, kcManager, app.Config.ExcludedTools, app.logger)
 
@@ -386,3 +391,58 @@ func (app *App) handleReadyz(w http.ResponseWriter, r *http.Request) {
 	}
 	json.NewEncoder(w).Encode(checks)
 }
+
+// serverInstructions provides context for Claude's Tool Search feature
+const serverInstructions = `Kite MCP Server provides secure access to Indian stock market trading via Zerodha Kite Connect API.
+
+## Tool Categories
+
+**Market Data (read-only, no authentication required for some):**
+- get_ltp - Get last traded price for instruments
+- get_quote - Get full quote data including depth
+- get_ohlc - Get OHLC (Open, High, Low, Close) data
+- get_historical_data - Historical OHLC candles for analysis
+- search_instruments - Find tradeable instruments by name/symbol
+
+**Portfolio (requires authentication):**
+- get_profile - User profile information
+- get_margins - Available trading margins (equity/commodity)
+- get_holdings - Long-term holdings (CNC positions)
+- get_positions - Intraday and overnight positions
+
+**Order Management (requires authentication):**
+- place_order - Place new orders (market, limit, SL, SL-M)
+- modify_order - Modify pending orders
+- cancel_order - Cancel pending orders
+- get_orders - List all orders for the day
+- get_order_history - Get status history of an order
+- get_trades - Get executed trades
+
+**GTT Orders (Good Till Triggered):**
+- place_gtt - Create GTT orders for automated trading
+- modify_gtt - Modify existing GTT orders
+- delete_gtt - Delete GTT orders
+- get_gtt_orders - List all GTT orders
+
+**Mutual Funds:**
+- get_mf_holdings - Mutual fund portfolio
+
+**Alerts:**
+- get_alerts - Get price alerts
+
+## Authentication
+Most tools require authentication. Use the OAuth flow to authenticate:
+1. Call authorize endpoint to get login URL
+2. User completes Zerodha login
+3. Callback provides session token
+4. All subsequent tool calls use the session
+
+## When to Use
+Use these tools when users ask about:
+- Stock prices, quotes, or market data for Indian markets
+- Portfolio holdings, positions, or margins
+- Placing, modifying, or canceling stock orders
+- Historical price data for analysis
+- Searching for stocks/instruments on NSE/BSE
+- GTT (Good Till Triggered) order management
+- Mutual fund investments via Zerodha`
