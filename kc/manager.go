@@ -13,16 +13,18 @@ import (
 	kiteconnect "github.com/zerodha/gokiteconnect/v4"
 	"github.com/zerodha/kite-mcp-server/app/metrics"
 	"github.com/zerodha/kite-mcp-server/kc/instruments"
+	"github.com/zerodha/kite-mcp-server/kc/persistence"
 	"github.com/zerodha/kite-mcp-server/kc/templates"
 )
 
 // Config holds configuration for creating a new kc Manager
 type Config struct {
-	APIKey      string
-	APISecret   string
-	Logger      *slog.Logger
-	Metrics     *metrics.Manager
-	Instruments *instruments.Manager
+	APIKey             string
+	APISecret          string
+	Logger             *slog.Logger
+	Metrics            *metrics.Manager
+	Instruments        *instruments.Manager
+	CredentialFilePath string // Path to encrypted credential file (optional)
 }
 
 // New creates a new kc Manager with the given configuration
@@ -57,6 +59,7 @@ func New(cfg Config) (*Manager, error) {
 	}
 
 	m.initializeSessionManager()
+	m.initializePersistence(cfg.CredentialFilePath)
 	return m, nil
 }
 
@@ -113,6 +116,95 @@ func (m *Manager) initializeSessionManager() {
 	})
 	sessionManager.StartCleanupRoutine(context.Background())
 	m.sessionManager = sessionManager
+}
+
+// initializePersistence sets up credential persistence if configured.
+func (m *Manager) initializePersistence(credentialFilePath string) {
+	if credentialFilePath == "" {
+		m.Logger.Info("Credential persistence disabled (no path configured)")
+		return
+	}
+
+	pm, err := persistence.New(persistence.Config{
+		FilePath: credentialFilePath,
+		Logger:   m.Logger,
+	})
+	if err != nil {
+		m.Logger.Warn("Credential persistence disabled", "error", err)
+		return
+	}
+
+	// Create adapter to bridge persistence.Manager to Persister interface
+	m.sessionManager.SetPersister(&persistenceAdapter{pm: pm})
+
+	// Load existing credentials
+	expired, err := m.sessionManager.LoadCredentials()
+	if err != nil {
+		m.Logger.Warn("Failed to load persisted credentials", "error", err)
+		return
+	}
+
+	// Log expired credentials
+	for _, e := range expired {
+		m.Logger.Warn("Expired credential found - re-login required",
+			"user_id", e.UserID,
+			"expired_at", e.ExpiredAt,
+		)
+	}
+
+	// Log restored credentials
+	restored := m.sessionManager.GetRestoredUserIDs()
+	if len(restored) > 0 {
+		m.Logger.Info("Restored credentials from disk", "user_count", len(restored), "users", restored)
+	}
+}
+
+// persistenceAdapter adapts persistence.Manager to the Persister interface.
+type persistenceAdapter struct {
+	pm *persistence.Manager
+}
+
+func (a *persistenceAdapter) Save(data *PersistedData) error {
+	// Convert to persistence package types
+	pData := &persistence.PersistedData{
+		Version:     data.Version,
+		Credentials: make(map[string]*persistence.PersistedCredential),
+		LastUpdated: data.LastUpdated,
+	}
+	for k, v := range data.Credentials {
+		pData.Credentials[k] = &persistence.PersistedCredential{
+			UserID:      v.UserID,
+			AccessToken: v.AccessToken,
+			ExpiresAt:   v.ExpiresAt,
+			SavedAt:     v.SavedAt,
+		}
+	}
+	return a.pm.Save(pData)
+}
+
+func (a *persistenceAdapter) Load() (*PersistedData, error) {
+	pData, err := a.pm.Load()
+	if err != nil {
+		return nil, err
+	}
+	if pData == nil {
+		return nil, nil
+	}
+	// Convert from persistence package types
+	data := &PersistedData{
+		Version:     pData.Version,
+		Credentials: make(map[string]*PersistedCredential),
+		LastUpdated: pData.LastUpdated,
+	}
+	for k, v := range pData.Credentials {
+		data.Credentials[k] = &PersistedCredential{
+			UserID:      v.UserID,
+			AccessToken: v.AccessToken,
+			ExpiresAt:   v.ExpiresAt,
+			SavedAt:     v.SavedAt,
+		}
+	}
+	return data, nil
 }
 
 // GetAuthenticatedClient is the single entry point for tools to get a valid Kite client.
@@ -184,6 +276,14 @@ func (m *Manager) GenerateLoginURL(sessionID string) (string, error) {
 
 func (m *Manager) Shutdown() {
 	m.Logger.Info("Shutting down Kite manager...")
+
+	// Save credentials before shutdown
+	if err := m.sessionManager.SaveCredentials(); err != nil {
+		m.Logger.Error("Failed to save credentials on shutdown", "error", err)
+	} else {
+		m.Logger.Info("Credentials saved successfully")
+	}
+
 	m.sessionManager.StopCleanupRoutine()
 	if m.Instruments != nil {
 		m.Instruments.Shutdown()

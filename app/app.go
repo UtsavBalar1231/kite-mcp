@@ -45,15 +45,16 @@ type StatusPageData struct {
 
 // Config holds the application configuration
 type Config struct {
-	KiteAPIKey      string
-	KiteAPISecret   string
-	AppMode         string
-	AppPort         string
-	AppHost         string
-	ExcludedTools   string
-	AdminSecretPath string
-	JWTSecret       string
-	OAuthIssuer     string
+	KiteAPIKey         string
+	KiteAPISecret      string
+	AppMode            string
+	AppPort            string
+	AppHost            string
+	ExcludedTools      string
+	AdminSecretPath    string
+	JWTSecret          string
+	OAuthIssuer        string
+	CredentialFilePath string // Path to encrypted credential file for session persistence
 }
 
 // Server mode constants
@@ -69,17 +70,28 @@ const (
 )
 
 func NewApp(logger *slog.Logger) *App {
+	// Default credential file path if not set
+	credPath := os.Getenv("CREDENTIAL_FILE_PATH")
+	if credPath == "" {
+		credPath = "~/.config/kite-mcp/credentials.enc"
+	}
+	// Allow explicit disable with empty string or "none"
+	if credPath == "none" || credPath == "disabled" {
+		credPath = ""
+	}
+
 	return &App{
 		Config: &Config{
-			KiteAPIKey:      os.Getenv("KITE_API_KEY"),
-			KiteAPISecret:   os.Getenv("KITE_API_SECRET"),
-			AppMode:         os.Getenv("APP_MODE"),
-			AppPort:         os.Getenv("APP_PORT"),
-			AppHost:         os.Getenv("APP_HOST"),
-			ExcludedTools:   os.Getenv("EXCLUDED_TOOLS"),
-			AdminSecretPath: os.Getenv("ADMIN_ENDPOINT_SECRET_PATH"),
-			JWTSecret:       os.Getenv("JWT_SECRET"),
-			OAuthIssuer:     os.Getenv("OAUTH_ISSUER"),
+			KiteAPIKey:         os.Getenv("KITE_API_KEY"),
+			KiteAPISecret:      os.Getenv("KITE_API_SECRET"),
+			AppMode:            os.Getenv("APP_MODE"),
+			AppPort:            os.Getenv("APP_PORT"),
+			AppHost:            os.Getenv("APP_HOST"),
+			ExcludedTools:      os.Getenv("EXCLUDED_TOOLS"),
+			AdminSecretPath:    os.Getenv("ADMIN_ENDPOINT_SECRET_PATH"),
+			JWTSecret:          os.Getenv("JWT_SECRET"),
+			OAuthIssuer:        os.Getenv("OAUTH_ISSUER"),
+			CredentialFilePath: credPath,
 		},
 		Version:   "v0.0.0",
 		startTime: time.Now(),
@@ -152,11 +164,12 @@ func (app *App) initializeServices() (*mcpsdk.Server, error) {
 
 	// --- Kite Connect Manager ---
 	kcManager, err := kc.New(kc.Config{
-		APIKey:      app.Config.KiteAPIKey,
-		APISecret:   app.Config.KiteAPISecret,
-		Logger:      app.logger,
-		Metrics:     app.metrics,
-		Instruments: instManager,
+		APIKey:             app.Config.KiteAPIKey,
+		APISecret:          app.Config.KiteAPISecret,
+		Logger:             app.logger,
+		Metrics:            app.metrics,
+		Instruments:        instManager,
+		CredentialFilePath: app.Config.CredentialFilePath,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to create Kite Connect manager: %w", err)
