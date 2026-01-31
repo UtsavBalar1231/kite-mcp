@@ -28,6 +28,7 @@ func GetAllTools() []Tool {
 	return []Tool{
 		// Tools for setting up the client
 		&LoginTool{},
+		&CompleteLoginTool{},
 
 		// Tools that get data from Kite Connect
 		&ProfileTool{},
