@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"html/template"
 	"log/slog"
@@ -187,7 +188,12 @@ func (app *App) initializeServices() (*mcpsdk.Server, error) {
 }
 
 func (app *App) createHTTPServer(url string) *http.Server {
-	return &http.Server{Addr: url}
+	return &http.Server{
+		Addr:         url,
+		ReadTimeout:  15 * time.Second,
+		WriteTimeout: 30 * time.Second,
+		IdleTimeout:  60 * time.Second,
+	}
 }
 
 func (app *App) setupGracefulShutdown(srv *http.Server) {
@@ -213,6 +219,11 @@ func (app *App) setupGracefulShutdown(srv *http.Server) {
 
 func (app *App) setupMux() *http.ServeMux {
 	mux := http.NewServeMux()
+
+	// Health endpoints (before auth middleware, no rate limiting)
+	mux.HandleFunc("GET /healthz", app.handleHealthz)
+	mux.HandleFunc("GET /readyz", app.handleReadyz)
+
 	if app.Config.AdminSecretPath != "" {
 		mux.HandleFunc("/admin/", app.metrics.AdminHTTPHandler())
 	}
@@ -260,7 +271,7 @@ func (app *App) startHTTPServerMode(srv *http.Server, mcpServer *mcpsdk.Server) 
 	)
 	mux := app.setupMux()
 	mux.Handle("/mcp", app.oauthServer.Middleware(http.HandlerFunc(streamable.ServeHTTP)))
-	srv.Handler = mux
+	srv.Handler = app.wrapWithMiddleware(mux)
 	app.serveHTTPServer(srv)
 }
 
@@ -273,7 +284,7 @@ func (app *App) startSSEServerMode(srv *http.Server, mcpServer *mcpsdk.Server, u
 	mux := app.setupMux()
 	mux.HandleFunc("/sse", sseHandler.ServeHTTP)
 	mux.HandleFunc("/message", sseHandler.ServeHTTP)
-	srv.Handler = mux
+	srv.Handler = app.wrapWithMiddleware(mux)
 	app.serveHTTPServer(srv)
 }
 
@@ -296,14 +307,14 @@ func (app *App) startHybridServerMode(srv *http.Server, mcpServer *mcpsdk.Server
 	mux.HandleFunc("/message", sseHandler.ServeHTTP)
 	mux.Handle("/mcp", app.oauthServer.Middleware(http.HandlerFunc(streamable.ServeHTTP)))
 
-	srv.Handler = mux
+	srv.Handler = app.wrapWithMiddleware(mux)
 	app.serveHTTPServer(srv)
 }
 
 func (app *App) startStdIOServer(srv *http.Server, mcpServer *mcpsdk.Server) {
 	app.logger.Info("Starting STDIO MCP server...")
 	mux := app.setupMux()
-	srv.Handler = mux
+	srv.Handler = app.wrapWithMiddleware(mux)
 	go app.serveHTTPServer(srv)
 	// Run the server on stdio transport
 	if err := mcpServer.Run(context.Background(), &mcpsdk.StdioTransport{}); err != nil {
@@ -324,6 +335,11 @@ func (app *App) getStatusData() StatusPageData {
 	return StatusPageData{Title: "Status", Version: app.Version, Mode: app.Config.AppMode}
 }
 
+// wrapWithMiddleware applies security headers and panic recovery middleware
+func (app *App) wrapWithMiddleware(handler http.Handler) http.Handler {
+	return RecoveryMiddleware(SecurityHeaders(handler), app.logger)
+}
+
 func (app *App) serveStatusPage(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/" {
 		http.NotFound(w, r)
@@ -337,4 +353,36 @@ func (app *App) serveStatusPage(w http.ResponseWriter, r *http.Request) {
 	if err := app.statusTemplate.ExecuteTemplate(w, "base", app.getStatusData()); err != nil {
 		app.logger.Error("Failed to execute status template", "error", err)
 	}
+}
+
+// handleHealthz is a liveness probe for Kubernetes
+func (app *App) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/plain")
+	w.WriteHeader(http.StatusOK)
+	w.Write([]byte("ok"))
+}
+
+// handleReadyz is a readiness probe for Kubernetes
+func (app *App) handleReadyz(w http.ResponseWriter, r *http.Request) {
+	checks := map[string]bool{
+		"kite_manager": app.kcManager != nil,
+		"oauth_server": app.oauthServer != nil,
+		"metrics":      app.metrics != nil,
+	}
+
+	allReady := true
+	for _, ok := range checks {
+		if !ok {
+			allReady = false
+			break
+		}
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	if allReady {
+		w.WriteHeader(http.StatusOK)
+	} else {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}
+	json.NewEncoder(w).Encode(checks)
 }
